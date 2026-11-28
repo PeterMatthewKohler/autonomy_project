@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import fmean, pstdev
@@ -75,7 +76,7 @@ def propagate_imu_heading(
         if (dt > 0):
             imu_heading = wrap_angle(imu_heading + sample.angular_velocity_z * dt)
             intervals += 1
-        prev_sample = sample
+            prev_sample = sample
     return (imu_heading, intervals)
 
 
@@ -92,11 +93,21 @@ class MatchedHeadingSample:
 
 
 @dataclass
+class HeadingTraceSample:
+    timestamp_ns: int
+    heading: float
+    correction_accepted: bool
+    time_since_correction_s: float | None
+
+
+@dataclass
 class CorrectedHeadingResult:
     final_heading: float
     accepted_observations: int
     stale_observations: int
     innovations: list[float]
+    trace: list[HeadingTraceSample] = field(default_factory=list)
+    suppressed_observations: int = 0
 
 
 def match_heading_observations(
@@ -139,50 +150,136 @@ def correct_heading(
 def estimate_corrected_heading(
     matches: list[MatchedHeadingSample], initial_heading: float,
     correction_gain: float, max_observation_age_s: float,
+    *, collect_trace: bool = False, gyro_bias_rad_s: float = 0.0,
+    dropout_window_ns: tuple[int, int] | None = None,
 ) -> CorrectedHeadingResult:
     """Run your prediction/correction loop on the matched stream."""
+    # Week 10 exercise: wire bias into prediction and implement the dropout
+    # gate before removing this guard. Record the suppressed count in the result.
+
     accepted = 0
     rejected = 0
+    suppressed = 0
     innovations = []
-
+    trace = []
+    last_correction_ns = None
 
     corrected_heading = initial_heading
     prev_match : MatchedHeadingSample | None = None
     for match in matches:
         if prev_match is None:
             prev_match = match
+            if collect_trace:
+                trace.append(HeadingTraceSample(
+                    match.imu.timestamp_ns, corrected_heading, False, None
+                ))
             continue
         # Propagate raw heading forward via IMU sample
         dt_imu_s = (match.imu.timestamp_ns - prev_match.imu.timestamp_ns) * 1e-9
         if (dt_imu_s <= 0):
-            prev_match = match
             continue
 
-        gyro_update = dt_imu_s * match.imu.angular_velocity_z
+        gyro_update = dt_imu_s * (match.imu.angular_velocity_z + gyro_bias_rad_s)
         corrected_heading = wrap_angle(
             corrected_heading + gyro_update
         )
+        correction_accepted = False
         # If we have an odometry sample, apply a correction
         if (match.observation is not None and
             match.observation_age_s is not None):
-            if (match.observation_age_s <= max_observation_age_s):
-                corrected_heading, wrapped_inno = correct_heading(
-                    corrected_heading,
-                    match.observation.yaw,
-                    correction_gain
-                )
-                accepted += 1
-                innovations.append(wrapped_inno)
-            else:
-                rejected += 1
+            # Apply suppression if supplied a dropout window
+            if (dropout_window_ns is None or
+                dropout_window_ns is not None and
+                (match.imu.timestamp_ns < dropout_window_ns[0] or
+                 match.imu.timestamp_ns >= dropout_window_ns[1])):
+                if (match.observation_age_s <= max_observation_age_s):
+                    corrected_heading, wrapped_inno = correct_heading(
+                        corrected_heading,
+                        match.observation.yaw,
+                        correction_gain
+                    )
+                    accepted += 1
+                    innovations.append(wrapped_inno)
+                    correction_accepted = True
+                    last_correction_ns = match.imu.timestamp_ns
+                else:
+                    rejected += 1
+            elif (dropout_window_ns is not None and
+                  (match.imu.timestamp_ns >= dropout_window_ns[0] and
+                   match.imu.timestamp_ns < dropout_window_ns[1])):
+                suppressed += 1
+        if collect_trace:
+            timestamp_ns = match.imu.timestamp_ns
+            time_since_correction_s = (
+                None if last_correction_ns is None
+                else (timestamp_ns - last_correction_ns) * 1e-9
+            )
+            trace.append(HeadingTraceSample(
+                timestamp_ns, corrected_heading, correction_accepted, time_since_correction_s
+            ))
         # Advance
         prev_match = match
     return CorrectedHeadingResult(
         corrected_heading,
         accepted,
         rejected,
-        innovations
+        innovations,
+        trace=trace,
+        suppressed_observations=suppressed
     )
+
+
+def print_replay_checkpoints(
+    result: CorrectedHeadingResult, odom: list[OdomSample], window_ns: tuple[int, int]
+) -> None:
+    start_ns, end_ns = window_ns
+    trace = result.trace
+    max_gap = max(
+        (row.time_since_correction_s for row in trace if row.time_since_correction_s is not None),
+        default=None,
+    )
+    print("Maximum time since last accepted correction: "
+          + (f"{max_gap:.6f} s" if max_gap is not None else "unavailable"))
+    print("\nCheckpoint errors")
+    # The end checkpoint precedes the first timestamp eligible to resume corrections.
+    for label, cutoff_ns in (("Window start", start_ns), ("Window end", end_ns - 1)):
+        row = max(
+            (row for row in trace if row.timestamp_ns <= cutoff_ns),
+            key=lambda row: row.timestamp_ns,
+            default=None,
+        )
+        print_replay_checkpoint(label, row, odom)
+    print_replay_checkpoint("Final sample", trace[-1], odom, final=True)
+
+
+def print_replay_checkpoint(
+    label: str, row: HeadingTraceSample | None, odom: list[OdomSample], *, final: bool = False
+) -> None:
+    if row is None:
+        print(f"{label}: no IMU sample at or before the checkpoint")
+        return
+    reference_index = bisect_right(odom, row.timestamp_ns, key=lambda sample: sample.timestamp_ns) - 1
+    reference = "reference unavailable"
+    error_text = "unavailable"
+    if reference_index >= 0:
+        sample = odom[reference_index]
+        age_s = (row.timestamp_ns - sample.timestamp_ns) * 1e-9
+        reference = (f"reference={sample.timestamp_ns} ns, reference yaw={sample.yaw:.6f} rad, "
+                     f"reference age={age_s:.6f} s")
+        error = calculate_heading_error(row.heading, sample.yaw)
+        error_text = f"{error:.6f} rad"
+        if final:
+            error_text += f" ({math.degrees(error):.6f} deg)"
+    sample_details = f"correction accepted={row.correction_accepted} | {reference}"
+    if final:
+        print("\nFinal estimate")
+        print(f"Corrected final heading: {row.heading:.6f} rad")
+        print(f"Corrected final error: {error_text}")
+        print(f"{label}: IMU={row.timestamp_ns} ns, {sample_details}")
+    else:
+        print(f"{label}: heading error={error_text} | IMU={row.timestamp_ns} ns, "
+              f"estimated yaw={row.heading:.6f} rad, {sample_details}")
+
 
 def print_topic_periods(label: str, samples: list) -> None:
     differences = [
@@ -199,42 +296,83 @@ def print_topic_periods(label: str, samples: list) -> None:
 
 
 def print_corrected_comparison(
-    samples: BagSamples, correction_gain: float, max_observation_age_s: float | None
+    samples: BagSamples, correction_gain: float, max_observation_age_s: float | None,
+    *, gyro_bias_rad_s: float = 0.0, dropout_window_s: tuple[float, float] | None = None,
+    suppress_odometry: bool = False,
 ) -> None:
-    print("\nWeek 9 prediction-correction scaffold")
-    print(f"Correction gain: {correction_gain:.6f}")
+    replay_requested = dropout_window_s is not None or gyro_bias_rad_s != 0.0
+    if suppress_odometry and dropout_window_s is None:
+        raise ValueError("Odometry suppression requires a dropout window.")
+    print("\nTopic timing (header timestamps)")
     print_topic_periods("IMU", samples.imu)
     print_topic_periods("Odometry", samples.odom)
+
+    if suppress_odometry:
+        case = "Biased dropout" if gyro_bias_rad_s != 0.0 else "Unbiased dropout"
+    else:
+        case = "Biased control" if gyro_bias_rad_s != 0.0 else "Baseline"
+    print(f"\nWeek 10 — {case}")
+    print("Run settings")
+    print(f"Gyro bias: {gyro_bias_rad_s:.6f} rad/s")
+    print(f"Correction gain: {correction_gain:.6f}")
+    correction_mode = "suppressed inside checkpoint window" if suppress_odometry else "enabled throughout"
+    print(f"Odometry corrections: {correction_mode}")
     if (max_observation_age_s is None or
         not math.isfinite(max_observation_age_s) or
         max_observation_age_s <= 0):
+        if replay_requested:
+            raise ValueError("Week 10 replay requires a finite, positive observation-age limit.")
         print(f"Observation-age limit: {max_observation_age_s}, must be finite and positive")
         return
     print(f"Observation-age limit: {max_observation_age_s:.6f} s")
+    window_ns = None
     try:
         interval = select_heading_interval(samples)
+        if dropout_window_s is not None:
+            start_s, end_s = dropout_window_s
+            duration_s = (interval.end_ns - interval.start_ns) * 1e-9
+            if not 0 <= start_s < end_s <= duration_s:
+                raise ValueError("The dropout window must fit within the shared heading interval.")
+            start_ns = round(start_s * 1e9)
+            end_ns = round(end_s * 1e9)
+            if start_ns >= end_ns:
+                raise ValueError("The dropout window must span at least one nanosecond.")
+            window_ns = (interval.start_ns + start_ns, interval.start_ns + end_ns)
         matches = match_heading_observations(interval.imu, samples.odom)
-        raw, _ = propagate_imu_heading(interval.imu, interval.odom_start.yaw)
         print(f"Comparison duration: {(interval.end_ns - interval.start_ns) * 1e-9:.6f} s")
-        print(f"Reference final odometry yaw: {interval.odom_end.yaw:.6f} rad")
-        print(f"Raw final heading: {raw:.6f} rad")
-        raw_error = calculate_heading_error(raw, interval.odom_end.yaw)
-        print(f"Raw final error: {raw_error:.6f} rad ({math.degrees(raw_error):.6f} deg)")
+        print(f"Initial heading anchor: {interval.odom_start.yaw:.6f} rad "
+              f"at IMU timestamp {interval.imu[0].timestamp_ns} ns")
+        if window_ns is not None:
+            start_ns, end_ns = window_ns
+            print(f"Checkpoint window: {start_ns} to {end_ns} ns "
+                  f"({(end_ns - start_ns) * 1e-9:.6f} s)")
         result = estimate_corrected_heading(
-            matches, interval.odom_start.yaw, correction_gain, max_observation_age_s
+            matches, interval.odom_start.yaw, correction_gain, max_observation_age_s,
+            collect_trace=window_ns is not None,
+            gyro_bias_rad_s=gyro_bias_rad_s,
+            dropout_window_ns=window_ns if suppress_odometry else None,
         )
     except (ValueError, NotImplementedError) as exc:
+        if replay_requested:
+            raise
         print(f"Corrected comparison unavailable: {exc}")
         return
+    print("\nObservation updates")
     print(f"Accepted observations: {result.accepted_observations}")
     print(f"Stale observations: {result.stale_observations}")
+    print(f"Suppressed observations: {result.suppressed_observations}")
     if result.innovations:
         print(f"Mean absolute wrapped innovation: {fmean(abs(x) for x in result.innovations):.6f} rad")
     else:
         print("Mean absolute wrapped innovation: unavailable (no accepted observations)")
-    print(f"Corrected final heading: {result.final_heading:.6f} rad")
-    error = calculate_heading_error(result.final_heading, interval.odom_end.yaw)
-    print(f"Corrected final error: {error:.6f} rad ({math.degrees(error):.6f} deg)")
+    if window_ns is None:
+        print("\nFinal estimate")
+        print(f"Reference final odometry yaw: {interval.odom_end.yaw:.6f} rad")
+        print(f"Corrected final heading: {result.final_heading:.6f} rad")
+        error = calculate_heading_error(result.final_heading, interval.odom_end.yaw)
+        print(f"Corrected final error: {error:.6f} rad ({math.degrees(error):.6f} deg)")
+    else:
+        print_replay_checkpoints(result, samples.odom, window_ns)
 
 
 def print_heading_comparison(samples: BagSamples) -> None:
@@ -424,6 +562,12 @@ def main() -> None:
     parser.add_argument("--correction-gain", type=float, default=0.05)
     parser.add_argument("--max-observation-age-s", type=float, default=None,
                         help="Your chosen maximum observation age in seconds")
+    parser.add_argument("--gyro-bias-rad-s", type=float, default=0.0,
+                        help="Gyro z bias in rad/s (default: 0)")
+    parser.add_argument("--dropout-window-s", type=float, nargs=2, metavar=("START", "END"),
+                        help="Replay checkpoints in seconds from the shared interval start")
+    parser.add_argument("--suppress-odometry", action="store_true",
+                        help="Enable the dropout exercise within the checkpoint window")
     parser.add_argument(
         "--storage-id", default="", help="Storage plugin; default: detect from metadata"
     )
@@ -434,6 +578,17 @@ def main() -> None:
         not math.isfinite(args.max_observation_age_s) or args.max_observation_age_s <= 0
     ):
         parser.error("Observation-age limit must be finite and positive.")
+    if not math.isfinite(args.gyro_bias_rad_s):
+        parser.error("Gyro bias must be finite.")
+    if args.dropout_window_s is not None:
+        start_s, end_s = args.dropout_window_s
+        if not (math.isfinite(end_s) and 0 <= start_s < end_s):
+            parser.error("Dropout window must have finite offsets with 0 <= START < END.")
+    if args.suppress_odometry and args.dropout_window_s is None:
+        parser.error("--suppress-odometry requires --dropout-window-s.")
+    replay_requested = args.gyro_bias_rad_s != 0.0 or args.dropout_window_s is not None
+    if replay_requested and args.max_observation_age_s is None:
+        parser.error("Week 10 replay requires --max-observation-age-s.")
     for bag in (args.stationary_bag, args.positive_yaw_bag):
         if bag is not None and not bag.is_dir():
             parser.error(f"Bag directory does not exist: {bag}")
@@ -451,10 +606,18 @@ def main() -> None:
         parser.exit(1, f"Error: {exc}\n")
 
     if stationary is not None:
-        print_summary("Stationary", stationary, stationary=True)
-    print_summary("Positive yaw", positive_yaw, stationary=False)
+        print_summary("Week 7 sensor summary — Stationary", stationary, stationary=True)
+    print_summary("Week 7 sensor summary — Positive yaw", positive_yaw, stationary=False)
     print_heading_comparison(positive_yaw)
-    print_corrected_comparison(positive_yaw, args.correction_gain, args.max_observation_age_s)
+    try:
+        print_corrected_comparison(
+            positive_yaw, args.correction_gain, args.max_observation_age_s,
+            gyro_bias_rad_s=args.gyro_bias_rad_s,
+            dropout_window_s=args.dropout_window_s,
+            suppress_odometry=args.suppress_odometry,
+        )
+    except (ValueError, NotImplementedError) as exc:
+        parser.exit(1, f"Error: {exc}\n")
 
 
 if __name__ == "__main__":

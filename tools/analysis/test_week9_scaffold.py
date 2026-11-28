@@ -43,6 +43,49 @@ class StreamMatchingTests(unittest.TestCase):
         self.assertNotIn('Corrected final heading:', printed)
 
 
+class ReplayScaffoldTests(unittest.TestCase):
+    def test_trace_distinguishes_anchor_accepted_correction_and_prediction(self):
+        second = 1_000_000_000
+        matches = analysis.match_heading_observations(
+            imu_at(0, second, 2 * second), [analysis.OdomSample(second, 0.5)]
+        )
+        result = analysis.estimate_corrected_heading(
+            matches, 0.0, 1.0, 0.5, collect_trace=True
+        )
+
+        self.assertEqual(
+            [(row.timestamp_ns, row.correction_accepted, row.time_since_correction_s)
+             for row in result.trace],
+            [(0, False, None), (second, True, 0.0), (2 * second, False, 1.0)],
+        )
+        self.assertAlmostEqual(result.trace[-1].heading, 0.5)
+
+    def test_checkpoint_report_uses_causal_reference_and_pre_resume_sample(self):
+        second = 1_000_000_000
+        samples = analysis.BagSamples(
+            imu=imu_at(0, second, 2 * second, 3 * second, 4 * second),
+            odom=[
+                analysis.OdomSample(0, 0.0),
+                analysis.OdomSample(second, 0.5),
+                analysis.OdomSample(2 * second + 100_000_000, 1.0),
+                analysis.OdomSample(4 * second, 1.5),
+            ],
+        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            analysis.print_corrected_comparison(
+                samples, 1.0, 1.0, dropout_window_s=(1.0, 3.0)
+            )
+
+        end_line = next(
+            line for line in output.getvalue().splitlines()
+            if line.startswith("Window end")
+        )
+        self.assertIn("IMU=2000000000 ns", end_line)
+        self.assertIn("reference=1000000000 ns", end_line)
+        self.assertIn("reference age=1.000000 s", end_line)
+
+
 class YourWeek9EquationTests(unittest.TestCase):
     def test_nonzero_propagation(self):
         step_ns = 400_000_000  # 0.4 seconds
@@ -64,7 +107,7 @@ class YourWeek9EquationTests(unittest.TestCase):
         ]
         heading, intervals = analysis.propagate_imu_heading(samples, 0.0)
         self.assertEqual(intervals, 1)
-        self.assertAlmostEqual(heading, 0.4)
+        self.assertAlmostEqual(heading, 0.2)
 
     def test_wrapped_innovation(self):
         predicted = M_PI - 0.1
