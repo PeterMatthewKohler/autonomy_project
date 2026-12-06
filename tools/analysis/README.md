@@ -1,5 +1,29 @@
 # Offline analysis
 
+## Run with Docker
+
+The image uses ROS 2 Humble Core, which runs natively on Apple Silicon, and
+adds the Python dependencies and SQLite3 and MCAP readers used by the analyzers.
+The container reads the scripts and recordings from a read-only mount of the
+checkout, so you can edit scripts or add recordings without rebuilding.
+
+With Docker running, build the image from the repository root.
+
+```bash
+docker build -t autonomy-analysis tools/analysis
+```
+
+Use either command from the repository root, substituting your bag directory
+as needed. The container already sources ROS 2 Humble.
+
+```bash
+docker run --rm -v "$PWD:/workspace:ro" autonomy-analysis \
+  python3 tools/analysis/analyze_mission.py bags/week5_mission
+
+docker run --rm -v "$PWD:/workspace:ro" autonomy-analysis \
+  python3 tools/analysis/analyze_imu_odom.py bags/week7_imu_stationary/positive_yaw
+```
+
 ## Week 5 mission analyzer
 
 Run from the repository root with the ROS 2 Python environment sourced:
@@ -121,6 +145,34 @@ from odometry. The report includes the gain, age limit, accepted and stale
 counts, mean absolute wrapped innovation, and raw and corrected final headings
 and errors over the same comparison interval. See the
 [Week 9 plan](../../docs/plans/2026-11-16-week-09.md).
+
+## Week 11 scalar heading exercise
+
+The analyzer is still the command-line entry point. The `imu_odom` package
+contains bag loading (`bag.py`), heading calculations and observation matching
+(`heading.py`), and replay reports (`report.py`).
+
+Start with the [Week 11 plan](../../docs/plans/2026-12-01-week-11.md). The
+exercise functions are in [`imu_odom/scalar.py`](imu_odom/scalar.py). Remove the
+skip decorator from `YourWeek11EquationTests` in `test_week9_scaffold.py` when
+you begin the equations. Once they pass, fill in `estimate_scalar_heading()`
+and populate each trace row with the variance and applied gain you select for
+reporting. Leave gain unset on rows without an accepted correction.
+
+The scalar mode uses the illustrative defaults `P₀ = 0.01 rad²`,
+`q = 0.001 rad²/s`, and `R = 0.01 rad²`. After implementing the replay, use the
+settings recorded in the [Week 10 response](../../docs/responses/2026-12-1-week-10.md).
+
+```bash
+python3 tools/analysis/analyze_imu_odom.py bags/week7_imu_stationary/positive_yaw \
+  --estimator scalar-kalman --max-observation-age-s 0.10 \
+  --gyro-bias-rad-s 0.02 --dropout-window-s 3.5 7.0 --suppress-odometry \
+  --trace-csv week11_trace.csv
+```
+
+Omit `--estimator` and `--trace-csv` to run the fixed-gain comparison with the
+same inputs. For Docker CSV export, use a path on a writable bind mount. The
+checkout mount in the Docker examples above is read-only.
 
 ## Tests
 
