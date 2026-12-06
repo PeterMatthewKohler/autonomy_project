@@ -198,8 +198,6 @@ class Week11ScaffoldTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
         self.assertIn("Week 11 scalar Kalman replay requires --max-observation-age-s.", output.getvalue())
 
-
-@unittest.skip("Enable when beginning the Week 11 equation exercise.")
 class YourWeek11EquationTests(unittest.TestCase):
     def test_prediction_wraps_heading_and_adds_process_variance(self):
         state = analysis.ScalarHeadingState(M_PI - 0.1, 0.01)
