@@ -174,6 +174,33 @@ Omit `--estimator` and `--trace-csv` to run the fixed-gain comparison with the
 same inputs. For Docker CSV export, use a path on a writable bind mount. The
 checkout mount in the Docker examples above is read-only.
 
+## Week 13 heading and gyro bias
+
+Start with [the replay exercise](../../docs/plans/2026-12-16-week-13.md).
+Remove the skip decorator in [test_week13_replay.py](test_week13_replay.py)
+and implement [`replay()`](imu_odom/two_state_replay.py) using the Week 12
+[`predict()` and `update()`](imu_odom/two_state.py) functions. The test uses
+constructed samples and needs Python and NumPy only.
+
+```bash
+python3 tools/analysis/test_week13_replay.py -v
+```
+
+Once the test passes, run the experiment from the repository root in the
+same ROS 2 environment as Week 7.
+
+```bash
+python3 tools/analysis/analyze_heading_bias.py \
+  bags/week7_imu_stationary/stationary \
+  bags/week7_imu_stationary/positive_yaw
+```
+
+The first bag supplies only the stationary gyro mean. The runner matches the
+turn samples, passes the Week 12 defaults and a 0.10 s age limit to your replay,
+and prints a Markdown table. The midpoint uses the trace row nearest halfway
+through the shared time interval. Record whether you logged the prior or
+posterior state and include the full test count in your response.
+
 ## Tests
 
 Run the ROS-independent analysis tests:
