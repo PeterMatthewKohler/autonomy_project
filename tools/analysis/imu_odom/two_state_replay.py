@@ -11,13 +11,15 @@ class TraceSample:
     """One IMU timestamp and the state you chose to log at that step.
     
     Stores the posterior when an observation is accepted,
-    otherwise the prediction. Innovation is None when no
-    correction was applied.
+    otherwise the prediction. Only accepted updates carry an innovation,
+    its variance, and the observation age from the message header stamps.
     """
 
     timestamp_ns: int
     state: two_state.State
     innovation_rad: float | None = None
+    innovation_variance_rad2: float | None = None
+    observation_age_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -53,8 +55,8 @@ def replay(
     trace = []
 
     for match in matches:
-        # Wait for the first observation
-        if (match.observation is None):
+        # Wait for the first imu+odom sample
+        if (curr_state is None and match.observation is None):
             continue
         # Init
         if prev_match is None:
@@ -76,7 +78,13 @@ def replay(
                 curr_state = updated_state.state
                 accepted += 1
                 # Log posterior
-                trace.append(TraceSample(match.imu.timestamp_ns, updated_state.state, updated_state.innovation_rad))
+                trace.append(TraceSample(
+                    timestamp_ns=match.imu.timestamp_ns,
+                    state=updated_state.state,
+                    innovation_rad=updated_state.innovation_rad,
+                    innovation_variance_rad2=updated_state.innovation_variance_rad2,
+                    observation_age_s=match.observation_age_s,
+                ))
                 prev_match = match
                 continue
             else:

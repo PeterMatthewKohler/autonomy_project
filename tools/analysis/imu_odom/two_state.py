@@ -45,6 +45,7 @@ class Update:
     innovation_rad: float
     heading_gain: float  # dimensionless
     bias_gain_per_s: float
+    innovation_variance_rad2: float | None
 
 
 def predict(
@@ -83,4 +84,4 @@ def update(predicted: State, observed_yaw_rad: float, config: FilterConfig) -> U
     bias_corrected = predicted.bias_rad_s + (K[1, 0] * y)
     cov_corrected = (np.identity(2) - K @ H) @ P_minus
     state = State(heading_corrected, bias_corrected, Covariance(*cov_corrected.flatten()))
-    return Update(state, y, K[0, 0], K[1, 0])
+    return Update(state, y, K[0, 0], K[1, 0], innovation_variance_rad2=S.item(0, 0))
