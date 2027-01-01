@@ -19,14 +19,15 @@ class PlanarTests(unittest.TestCase):
                     self.assertAlmostEqual(case.target.y_m, direction * 2.54647908947)
                     self.assertAlmostEqual(case.target.yaw_rad, direction * math.pi / 2)
 
-    @unittest.skip("Week 15: write the three assertions, then remove this decorator")
     def test_rotated_step(self):
         # Deliberately large synthetic turn to expose update order and wrapping.
         start = Pose(1.0, -2.0, math.pi / 2)
         end = predict_pose(start, speed_m_s=0.8, rate_rad_s=math.pi, dt_s=0.75)
         # TODO(you): hand-check both odom coordinates (m) and wrapped yaw (rad).
         # Replace this guard with three independent approximate assertions.
-        self.fail("Add your expected one-step pose")
+        self.assertAlmostEqual(end.x_m, start.x_m)
+        self.assertAlmostEqual(end.y_m, start.y_m + 0.8 * 0.75)
+        self.assertAlmostEqual(end.yaw_rad, start.yaw_rad + math.pi * 0.75 - (2 * math.pi))
 
 
 if __name__ == "__main__":

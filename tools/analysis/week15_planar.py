@@ -24,8 +24,12 @@ def predict_pose(pose: Pose, speed_m_s: float, rate_rad_s: float, dt_s: float) -
     # TODO(you): Take one forward Euler step with base_link forward speed
     # (m/s) and signed yaw rate (rad/s). Use the start heading for translation.
     # Return x, y (m) and wrapped yaw (rad). wrap_angle is available above.
-    raise NotImplementedError("TODO(you): implement predict_pose in week15_planar.py")
-
+    theta_rad = wrap_angle(pose.yaw_rad + rate_rad_s * dt_s)
+    dx_m = speed_m_s * math.cos(pose.yaw_rad) * dt_s
+    dy_m = speed_m_s * math.sin(pose.yaw_rad) * dt_s
+    return Pose(pose.x_m + dx_m,
+                pose.y_m + dy_m,
+                theta_rad)
 
 @dataclass(frozen=True)
 class Turn:
